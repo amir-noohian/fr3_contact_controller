@@ -41,11 +41,11 @@ Run inside the container:
 ```bash
 cd /ros2_ws
 source /opt/ros/jazzy/setup.bash
-colcon build --symlink-install --packages-up-to franka_bringup fr3_joint_controller \
+colcon build --symlink-install --packages-up-to franka_bringup fr3_contact_controller \
   --cmake-args -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING=OFF
 source install/setup.bash
 ros2 pkg prefix franka_bringup
-ros2 pkg prefix fr3_joint_controller
+ros2 pkg prefix fr3_contact_controller
 ```
 
 Both package paths should be under `/ros2_ws/install`. Source
@@ -76,8 +76,9 @@ In a second sourced container shell, verify feedback and plugin discovery:
 ```bash
 ros2 topic echo /joint_states --once
 ros2 control list_hardware_interfaces
-ros2 control list_controller_types | grep fr3_joint_controller
+ros2 control list_controller_types | grep fr3_contact_controller
 ```
 
 For tool and stiffness frame configuration, see the
-[Cartesian force controller setup](CARTESIAN_FORCE_CONTROL.md).
+[Cartesian force controller setup](CARTESIAN_FORCE_CONTROL.md) or
+[Cartesian hybrid controller setup](CARTESIAN_HYBRID_CONTROL.md).

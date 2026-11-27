@@ -2,3 +2,4 @@
 .franka_ros2/
 .franka_deps/
 __pycache__/
+/data/

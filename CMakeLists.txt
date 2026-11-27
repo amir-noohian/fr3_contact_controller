@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.8)
-project(fr3_joint_controller)
+project(fr3_contact_controller)
 
 if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   add_compile_options(-Wall -Wextra -Wpedantic)
@@ -31,10 +31,12 @@ if(BUILD_TESTING)
 endif()
 
 add_library(${PROJECT_NAME} SHARED
-  src/cartesian_force_control.cpp
-  src/joint_effort_controller.cpp
+  src/cartesian_force_controller.cpp
+  src/cartesian_hybrid_controller.cpp
+  src/joint_controller.cpp
 )
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
+target_include_directories(${PROJECT_NAME} PRIVATE include)
 
 ament_target_dependencies(${PROJECT_NAME}
   control_msgs
@@ -57,6 +59,8 @@ pluginlib_export_plugin_description_file(
 install(TARGETS ${PROJECT_NAME}
   LIBRARY DESTINATION lib
 )
-install(FILES cartesian_force_controller.yaml DESTINATION share/${PROJECT_NAME})
+install(DIRECTORY include/ DESTINATION include)
+install(FILES cartesian_force_controller.yaml cartesian_hybrid_controller.yaml joint_controller.yaml
+  DESTINATION share/${PROJECT_NAME})
 
 ament_package()

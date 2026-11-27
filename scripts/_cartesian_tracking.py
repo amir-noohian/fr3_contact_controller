@@ -9,15 +9,14 @@ import numpy as np
 from rosbags.highlevel import AnyReader, AnyReaderError
 from rosbags.typesys import Stores, get_typestore
 
-TOPIC = "/cartesian_force_controller/force_tracking"
 MESSAGE_TYPE = "std_msgs/msg/Float64MultiArray"
 PHASE_NAMES = (
     "Taring", "Seeking contact", "Regulating", "Complete", "Invalid state",
     "Force limit", "Workspace limit", "Joint limit", "Jacobian limit",
     "No contact", "Contact lost", "Speed limit",
-    "Settling", "Settling timed out", "Tare timed out",
+    "Settling", "Settling timed out", "Tare timed out", "X tracking limit", "X speed limit",
 )
-TERMINAL_PHASES = (*range(3, 12), 13, 14)
+TERMINAL_PHASES = (*range(3, 12), *range(13, 17))
 
 
 def read_tracking(bag, topic):
@@ -32,21 +31,27 @@ def read_tracking(bag, topic):
 
         for connection, timestamp, raw in reader.messages(connections=connections):
             message = reader.deserialize(raw, connection.msgtype)
-            if len(message.data) not in (15, 16, 17):
-                raise ValueError("Expected 15, 16, or 17 values in each force tracking sample.")
+            if len(message.data) not in (15, 16, 17, 21):
+                raise ValueError("Unexpected Cartesian controller telemetry layout.")
             target, reference, measured, phase = message.data[[1, 2, 3, 7]]
             if phase not in range(len(PHASE_NAMES)):
                 raise ValueError(f"Unknown force tracking phase {phase}.")
             timestamps.append(timestamp)
             vertical_speed = message.data[15] if len(message.data) >= 16 else np.nan
-            speed_guard = message.data[16] if len(message.data) == 17 else 0.02
-            samples.append((target, reference, measured, int(phase), vertical_speed, speed_guard))
+            speed_guard = message.data[16] if len(message.data) >= 17 else 0.02
+            reference_x = message.data[17] if len(message.data) == 21 else np.nan
+            samples.append((
+                target, reference, measured, int(phase), vertical_speed, speed_guard,
+                message.data[5], reference_x,
+            ))
 
     if not samples:
         raise ValueError(f"The bag has no samples on {topic!r}.")
 
     elapsed = (np.asarray(timestamps, dtype=np.int64) - timestamps[0]) * 1e-9
-    target, reference, measured, phase, vertical_speed, speed_guard = np.asarray(samples).T
+    target, reference, measured, phase, vertical_speed, speed_guard, x, reference_x = (
+        np.asarray(samples).T
+    )
     phase = phase.astype(int)
     # The controller republishes its terminal status until deactivated.
     # Keep the first stop sample without letting repeated samples stretch the plot.
@@ -55,15 +60,18 @@ def read_tracking(bag, topic):
         stop -= 1
     return (
         elapsed[:stop], target[:stop], reference[:stop], measured[:stop],
-        phase[:stop], vertical_speed[:stop], speed_guard[:stop],
+        phase[:stop], vertical_speed[:stop], speed_guard[:stop], x[:stop], reference_x[:stop],
     )
 
 
-def plot_tracking(elapsed, target, reference, measured, phase, vertical_speed, speed_guard):
+def plot_tracking(elapsed, target, reference, measured, phase, vertical_speed, speed_guard,
+                  x, reference_x):
     has_speed = np.isfinite(vertical_speed).any()
+    has_x = np.isfinite(reference_x).any()
+    panel_count = 1 + int(has_speed) + int(has_x)
     _, axes = plt.subplots(
-        2 if has_speed else 1, 1, sharex=True, squeeze=False,
-        figsize=(10, 7 if has_speed else 5), layout="constrained",
+        panel_count, 1, sharex=True, squeeze=False,
+        figsize=(10, 5 + 2 * (panel_count - 1)), layout="constrained",
     )
     ax = axes[0, 0]
     taring = phase == 0
@@ -85,7 +93,8 @@ def plot_tracking(elapsed, target, reference, measured, phase, vertical_speed, s
             xytext=(-4, -5), textcoords="offset points", ha="right", va="top",
         )
 
-    ax.set(title="FR3 Cartesian force tracking", ylabel="Force (N)")
+    title = "FR3 Cartesian hybrid tracking" if has_x else "FR3 Cartesian force tracking"
+    ax.set(title=title, ylabel="Force (N)")
     ax.grid(alpha=0.3)
     ax.legend()
     if has_speed:
@@ -96,20 +105,24 @@ def plot_tracking(elapsed, target, reference, measured, phase, vertical_speed, s
         speed_ax.set_ylabel("Vertical velocity (mm/s)")
         speed_ax.grid(alpha=0.3)
         speed_ax.legend()
+    if has_x:
+        x_ax = axes[-1, 0]
+        x_origin = x[0]
+        x_ax.plot(elapsed, 1000 * (reference_x - x_origin), "--", label="Reference X")
+        x_ax.plot(elapsed, 1000 * (x - x_origin), label="Measured X")
+        x_ax.set_ylabel("X displacement (mm)")
+        x_ax.grid(alpha=0.3)
+        x_ax.legend()
     axes[-1, 0].set_xlabel("Time since first sample (s)")
     plt.show()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+def main(default_topic, description):
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("bag", type=Path, help="ROS 2 bag directory containing metadata.yaml")
-    parser.add_argument("--topic", default=TOPIC, help="Tracking topic to read")
+    parser.add_argument("--topic", default=default_topic, help="Tracking topic to read")
     args = parser.parse_args()
     try:
         plot_tracking(*read_tracking(args.bag, args.topic))
     except (AnyReaderError, OSError, ValueError) as error:
         parser.exit(1, f"Could not plot force tracking data: {error}\n")
-
-
-if __name__ == "__main__":
-    main()

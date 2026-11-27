@@ -1,0 +1,3 @@
+joint_controller:
+  ros__parameters:
+    type: fr3_contact_controller/JointController

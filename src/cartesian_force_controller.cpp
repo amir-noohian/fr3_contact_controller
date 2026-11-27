@@ -6,8 +6,10 @@
 #include <chrono>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <controller_interface/controller_interface.hpp>
@@ -19,7 +21,9 @@
 #include <realtime_tools/realtime_publisher.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
-namespace fr3_joint_controller
+#include "fr3_contact_controller/cartesian_hybrid_controller.hpp"
+
+namespace fr3_contact_controller
 {
 namespace
 {
@@ -36,17 +40,35 @@ constexpr double stationary_speed = 0.02;
 constexpr double pose_tolerance = 0.02;
 constexpr double transition_duration = 0.15;
 constexpr double no_contact_travel = 0.01;
+constexpr double max_tool_travel = 0.02;
+
+constexpr std::pair<const char *, double HybridContact::*> hybrid_parameters[]{
+  {"x_offset_m", &HybridContact::x_offset},
+  {"x_motion_s", &HybridContact::motion_seconds},
+  {"x_final_hold_s", &HybridContact::hold_seconds},
+  {"x_kp", &HybridContact::kp},
+  {"x_kd", &HybridContact::kd},
+  {"x_ki", &HybridContact::ki},
+  {"x_max_acceleration", &HybridContact::max_acceleration},
+  {"x_max_error_m", &HybridContact::max_error},
+  {"x_max_speed_m_s", &HybridContact::max_speed},
+  {"x_integral_limit_m_s2", &HybridContact::integral_limit},
+  {"min_xz_singular_value_m_rad", &HybridContact::min_singular_value},
+  {"jacobian_filter_time_s", &HybridContact::jacobian_filter_time},
+  {"active_excursion_rad", &HybridContact::joint2_excursion},
+  {"joint_4_excursion_rad", &HybridContact::joint4_excursion},
+};
 
 enum class Phase {
   taring = 0, force_control = 2, complete, invalid_state, force_limit,
   workspace_limit, joint_limit, jacobian_limit, no_contact, contact_lost, speed_limit,
-  tare_timeout = 14
+  tare_timeout = 14, x_tracking_limit, x_speed_limit
 };
 
 bool terminal_phase(Phase phase)
 {
   return (phase >= Phase::complete && phase <= Phase::speed_limit) ||
-         phase == Phase::tare_timeout;
+         phase >= Phase::tare_timeout;
 }
 
 double smooth_step(double fraction)
@@ -101,7 +123,12 @@ class CartesianForceController : public controller_interface::ControllerInterfac
   using Configuration = controller_interface::InterfaceConfiguration;
   using State = rclcpp_lifecycle::State;
 
+protected:
+  explicit CartesianForceController(HybridContact hybrid) : hybrid_(std::move(hybrid)) {}
+
 public:
+  CartesianForceController() = default;
+
   Callback on_init() override
   {
     auto_declare<std::string>("force_sensor", "fr3_tcp");
@@ -113,10 +140,17 @@ public:
     auto_declare<std::vector<double>>(
       "contact_pose", {-0.0675195, 0.396815, 0.0480358, -1.59451, -0.0303511, 2.00252, 0.828859});
     auto_declare<double>("force_target", 2.0);
+    auto_declare<double>("max_measured_force", 12.0);
     auto_declare<double>("max_vertical_speed", 0.02);
     auto_declare<double>("force_kp", 0.2);
     auto_declare<double>("force_ki", 0.5);
-    auto_declare<double>("run_duration", 6.0);
+    if (hybrid_) {
+      for (const auto & [name, field] : hybrid_parameters) {
+        auto_declare<double>(name, (*hybrid_).*field);
+      }
+    } else {
+      auto_declare<double>("run_duration", 6.0);
+    }
     auto_declare<double>("force_ramp", 2.0);
     auto_declare<double>("contact_loss", 0.5);
     return Callback::SUCCESS;
@@ -163,12 +197,23 @@ public:
       const auto pose = node->get_parameter("contact_pose").as_double_array();
       require_contact_pose_ = node->get_parameter("require_contact_pose").as_bool();
       target_ = node->get_parameter("force_target").as_double();
+      max_measured_force_ = node->get_parameter("max_measured_force").as_double();
       max_vertical_speed_ = node->get_parameter("max_vertical_speed").as_double();
       kp_ = node->get_parameter("force_kp").as_double();
       ki_ = node->get_parameter("force_ki").as_double();
-      duration_ = node->get_parameter("run_duration").as_double();
       ramp_ = node->get_parameter("force_ramp").as_double();
       contact_loss_ = node->get_parameter("contact_loss").as_double();
+      if (hybrid_) {
+        for (const auto & [name, field] : hybrid_parameters) {
+          (*hybrid_).*field = node->get_parameter(name).as_double();
+        }
+        if (!hybrid_->valid()) {
+          throw std::invalid_argument("Invalid hybrid x trajectory, gains, or limits");
+        }
+        duration_ = hybrid_->motion_seconds + hybrid_->hold_seconds + ramp_;
+      } else {
+        duration_ = node->get_parameter("run_duration").as_double();
+      }
       for (const double value : {target_, kp_, ki_, duration_, ramp_, contact_loss_}) {
         if (!std::isfinite(value) || value < 0.0) {
           throw std::invalid_argument("Force and timing parameters must be finite and nonnegative");
@@ -182,9 +227,15 @@ public:
       if (!std::isfinite(max_vertical_speed_) || max_vertical_speed_ <= 0.0) {
         throw std::invalid_argument("max_vertical_speed must be finite and positive");
       }
+      if (!std::isfinite(max_measured_force_) || max_measured_force_ <= 0.0) {
+        throw std::invalid_argument("max_measured_force must be finite and positive");
+      }
 
       model_ = pinocchio::Model{};
       pinocchio::urdf::buildModelFromXML(get_robot_description(), model_);
+      if (hybrid_) {
+        model_.gravity.setZero();
+      }
       if (model_.nq != 7 || model_.nv != 7 || !model_.existFrame(flange)) {
         throw std::invalid_argument("Expected a seven-joint FR3 model containing the flange frame");
       }
@@ -215,7 +266,7 @@ public:
         *node, "~/force_tracking", rclcpp::QoS(10));
       telemetry_ = std::make_unique<realtime_tools::RealtimePublisher<Telemetry>>(publisher);
       telemetry_->lock();
-      telemetry_->msg_.data.resize(17);
+      telemetry_->msg_.data.resize(hybrid_ ? 21 : 17);
       telemetry_->unlock();
       state_subscription_.reset();
       robot_transforms_.writeFromNonRT(RobotTransforms{});
@@ -296,6 +347,9 @@ public:
     publish_elapsed_ = 0.0;
     phase_ = Phase::taring;
     origin_pending_ = true;
+    if (hybrid_) {
+      hybrid_->reset(0.0);
+    }
     return write_efforts(previous_) ? Callback::SUCCESS : Callback::ERROR;
   }
 
@@ -334,15 +388,20 @@ public:
     }
     elapsed_ += dt;
     measured_ = force.z() - tare_;
-    if (std::abs(measured_) > 12.0) {
+    if (std::abs(measured_) > max_measured_force_) {
       return stop(Phase::force_limit, dt, step);
     }
 
     // Shift the flange Jacobian to the tool point without changing the world-aligned axes.
     const Eigen::Vector3d offset = tool_position_ - flange.translation();
     Eigen::Matrix<double, 1, 7> z_jacobian;
+    PlanarJacobian planar_jacobian;
     for (Eigen::Index i = 0; i < z_jacobian.size(); ++i) {
-      z_jacobian[i] = jacobian_(2, i) + jacobian_.col(i).tail<3>().cross(offset).z();
+      const Eigen::Vector3d tool_shift = jacobian_.col(i).tail<3>().cross(offset);
+      z_jacobian[i] = jacobian_(2, i) + tool_shift.z();
+      if (hybrid_) {
+        planar_jacobian(0, i) = jacobian_(0, i) + tool_shift.x();
+      }
     }
     if (!z_jacobian.allFinite() ||
       std::hypot(z_jacobian[v_index_[joint2]], z_jacobian[v_index_[joint4]]) < 0.05)
@@ -357,9 +416,17 @@ public:
     if (origin_pending_) {
       origin_ = tool_position_;
       origin_pending_ = false;
+      if (hybrid_) {
+        hybrid_->reference_x = origin_.x();
+      }
     }
     const Eigen::Vector3d displacement = tool_position_ - origin_;
-    if (std::hypot(displacement.x(), displacement.z()) > 0.02) {
+    const bool outside_workspace = hybrid_ && phase_ == Phase::force_control ?
+      std::abs(displacement.z()) > max_tool_travel ||
+      displacement.x() < std::min(0.0, hybrid_->x_offset) - hybrid_->max_error ||
+      displacement.x() > std::max(0.0, hybrid_->x_offset) + hybrid_->max_error :
+      std::hypot(displacement.x(), displacement.z()) > max_tool_travel;
+    if (outside_workspace) {
       return stop(Phase::workspace_limit, dt, step);
     }
     if (!active_joints_in_bounds()) {
@@ -378,13 +445,17 @@ public:
       if (tare_time_ >= tare_duration) {
         tare_ = tare_sum_ / tare_time_;
         measured_ = force.z() - tare_;
-        if (std::abs(measured_) > 12.0) {
+        if (std::abs(measured_) > max_measured_force_) {
           return stop(Phase::force_limit, dt, step);
         }
         phase_ = Phase::force_control;
         phase_elapsed_ = 0.0;
         preload_ = std::clamp(measured_, 0.0, 10.0);
         handoff_effort_ = previous_;
+        if (hybrid_) {
+          origin_.x() = tool_position_.x();
+          hybrid_->reset(origin_.x());
+        }
       } else if (phase_elapsed_ >= tare_timeout) {
         return stop(Phase::tare_timeout, dt, step);
       }
@@ -402,7 +473,9 @@ public:
           contact_confirmed_ = contact_time_ >= 0.03;
         }
       }
-      const bool unloading = phase_elapsed_ >= duration_ - ramp_;
+      const double unload_start = hybrid_ ? hybrid_->motion_seconds + hybrid_->hold_seconds :
+        duration_ - ramp_;
+      const bool unloading = phase_elapsed_ >= unload_start;
       const bool contact_lost = contact_confirmed_ && measured_ < contact_loss_;
       if (phase_elapsed_ >= duration_ || (unloading && contact_lost)) {
         return stop(Phase::complete, dt, step);
@@ -410,8 +483,9 @@ public:
       if (contact_lost) {
         return stop(Phase::contact_lost, dt, step);
       }
-      reference_ = unloading ?
-        target_ * smooth_step((duration_ - phase_elapsed_) / ramp_) :
+      const double unload_force = hybrid_ ? preload_ : 0.0;
+      reference_ = unloading ? unload_force +
+        (target_ - unload_force) * smooth_step((duration_ - phase_elapsed_) / ramp_) :
         preload_ + smooth_step(phase_elapsed_ / ramp_) * (target_ - preload_);
       raw_force = reference_ + kp_ * (reference_ - measured_) + integral_;
       compression_ = std::clamp(raw_force, 0.0, 10.0);
@@ -422,19 +496,45 @@ public:
       return stop(Phase::invalid_state, dt, step);
     }
 
+    double wrench_x = 0.0;
+    if (hybrid_ && phase_ == Phase::force_control) {
+      planar_jacobian.row(1) = z_jacobian;
+      const auto status = hybrid_->update(
+        model_, *data_, q_, dq_, planar_jacobian, {v_index_[joint2], v_index_[joint4]},
+        tool_position_.x(), phase_elapsed_, dt);
+      switch (status) {
+        case HybridMotionStatus::ok:
+          wrench_x = hybrid_->wrench_x;
+          break;
+        case HybridMotionStatus::jacobian_limit:
+          return stop(Phase::jacobian_limit, dt, step);
+        case HybridMotionStatus::tracking_limit:
+          return stop(Phase::x_tracking_limit, dt, step);
+        case HybridMotionStatus::speed_limit:
+          return stop(Phase::x_speed_limit, dt, step);
+        case HybridMotionStatus::invalid_state:
+          return stop(Phase::invalid_state, dt, step);
+      }
+    }
+
     const double blend = smooth_step(phase_elapsed_ / transition_duration);
     Joints command{};
     bool active_limited = false;
     for (std::size_t i = 0; i < joints_.size(); ++i) {
       const double position_error = start_[i] - q_[q_index_[i]];
       const bool active = active_joint(i);
-      if (std::abs(position_error) > (active ? 0.10 : 0.08)) {
+      const double excursion = hybrid_ && active && phase_ == Phase::force_control ?
+        (i == joint2 ? hybrid_->joint2_excursion : hybrid_->joint4_excursion) :
+        (active ? 0.10 : 0.08);
+      if (std::abs(position_error) > excursion) {
         return stop(Phase::joint_limit, dt, step);
       }
       const double velocity = dq_[v_index_[i]];
       double raw = hold_kp[i] * position_error - hold_kd[i] * velocity;
       if (active && phase_ == Phase::force_control) {
-        const double force_effort = -compression_ * z_jacobian[v_index_[i]];
+        const auto index = v_index_[i];
+        const double force_effort = -compression_ * z_jacobian[index] +
+          (hybrid_ ? wrench_x * planar_jacobian(0, index) : 0.0);
         raw = handoff_effort_[i] + blend * (force_effort - handoff_effort_[i]);
       }
       if (!std::isfinite(raw)) {
@@ -452,6 +552,9 @@ public:
       blend >= 1.0 && !active_limited && can_integrate)
     {
       integral_ = std::clamp(integral_ + ki_ * dt * error, -2.0, 2.0);
+    }
+    if (hybrid_ && phase_ == Phase::force_control && blend >= 1.0 && !active_limited) {
+      hybrid_->integral = hybrid_->next_integral;
     }
     if (!write_efforts(command)) {
       write_efforts(Joints{});
@@ -538,6 +641,9 @@ private:
     phase_ = phase;
     reference_ = 0.0;
     compression_ = 0.0;
+    if (hybrid_) {
+      hybrid_->wrench_x = 0.0;
+    }
     publish_elapsed_ = 0.02;
     return ramp_down(dt, step);
   }
@@ -574,6 +680,12 @@ private:
     std::copy(previous_.begin(), previous_.end(), values.begin() + 8);
     values[15] = vertical_speed_;
     values[16] = max_vertical_speed_;
+    if (hybrid_) {
+      values[17] = hybrid_->reference_x;
+      values[18] = hybrid_->reference_velocity;
+      values[19] = hybrid_->measured_velocity;
+      values[20] = hybrid_->wrench_x;
+    }
     telemetry_->unlockAndPublish();
   }
 
@@ -591,6 +703,7 @@ private:
   Eigen::VectorXd q_, dq_;
   Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian_;
   Eigen::Vector3d tool_position_, origin_;
+  std::optional<HybridContact> hybrid_;
   std::unique_ptr<realtime_tools::RealtimePublisher<Telemetry>> telemetry_;
   realtime_tools::RealtimeBuffer<RobotTransforms> robot_transforms_;
   rclcpp::Subscription<franka_msgs::msg::FrankaRobotState>::SharedPtr state_subscription_;
@@ -599,12 +712,21 @@ private:
   bool origin_pending_{false};
   bool contact_confirmed_{false};
   Phase phase_{Phase::taring};
-  double target_{}, max_vertical_speed_{}, kp_{}, ki_{}, duration_{}, ramp_{}, contact_loss_{};
+  double target_{}, max_measured_force_{}, max_vertical_speed_{};
+  double kp_{}, ki_{}, duration_{}, ramp_{}, contact_loss_{};
   double tare_time_{}, tare_sum_{}, tare_{};
   double elapsed_{}, phase_elapsed_{}, contact_time_{}, integral_{}, preload_{}, vertical_speed_{};
   double measured_{}, reference_{}, compression_{}, publish_elapsed_{};
 };
-}  // namespace fr3_joint_controller
+
+class CartesianHybridController : public CartesianForceController
+{
+public:
+  CartesianHybridController() : CartesianForceController(HybridContact{}) {}
+};
+}  // namespace fr3_contact_controller
 
 PLUGINLIB_EXPORT_CLASS(
-  fr3_joint_controller::CartesianForceController, controller_interface::ControllerInterface)
+  fr3_contact_controller::CartesianForceController, controller_interface::ControllerInterface)
+PLUGINLIB_EXPORT_CLASS(
+  fr3_contact_controller::CartesianHybridController, controller_interface::ControllerInterface)

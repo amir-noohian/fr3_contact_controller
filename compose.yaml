@@ -17,7 +17,7 @@ services:
     volumes:
       - ./.franka_ros2:/ros2_ws/src/franka_ros2:ro
       - ./.franka_deps:/ros2_ws/src/dependencies
-      - ./:/ros2_ws/src/fr3_joint_controller
+      - ./:/ros2_ws/src/fr3_contact_controller
     cap_add:
       - SYS_NICE
     ulimits:

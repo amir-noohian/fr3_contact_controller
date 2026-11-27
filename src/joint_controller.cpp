@@ -12,10 +12,10 @@
 #include <rclcpp/create_publisher.hpp>
 #include <realtime_tools/realtime_publisher.hpp>
 
-namespace fr3_joint_controller
+namespace fr3_contact_controller
 {
 
-class JointEffortController : public controller_interface::ControllerInterface
+class JointController : public controller_interface::ControllerInterface
 {
 public:
   controller_interface::CallbackReturn on_init() override
@@ -280,8 +280,8 @@ private:
 
 };
 
-}  // namespace fr3_joint_controller
+}  // namespace fr3_contact_controller
 
 PLUGINLIB_EXPORT_CLASS(
-  fr3_joint_controller::JointEffortController,
+  fr3_contact_controller::JointController,
   controller_interface::ControllerInterface)

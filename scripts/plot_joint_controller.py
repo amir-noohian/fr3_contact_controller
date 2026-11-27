@@ -9,13 +9,18 @@ import numpy as np
 from rosbags.highlevel import AnyReader, AnyReaderError
 from rosbags.typesys import Stores, get_typestore
 
-DEFAULT_TOPIC = "/joint_effort_controller/joint2_tracking"
+DEFAULT_TOPIC = "/joint_controller/joint2_tracking"
+LEGACY_TOPIC = "/joint_effort_controller/joint2_tracking"
 MESSAGE_TYPE = "control_msgs/msg/JointControllerState"
 
 
-def read_tracking(bag_path, topic):
+def read_tracking(bag_path, topic=None):
     samples = []
     with AnyReader([bag_path], default_typestore=get_typestore(Stores.ROS2_JAZZY)) as reader:
+        if topic is None:
+            topics = {item.topic for item in reader.connections}
+            topic = next((name for name in (DEFAULT_TOPIC, LEGACY_TOPIC) if name in topics),
+                         DEFAULT_TOPIC)
         connections = [item for item in reader.connections if item.topic == topic]
         if not connections:
             raise ValueError(f"Topic {topic!r} is missing from the bag.")
@@ -62,12 +67,12 @@ def plot_tracking(elapsed, reference, measured, effort, title):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bag", type=Path, help="ROS 2 bag directory containing metadata.yaml")
-    parser.add_argument("--topic", default=DEFAULT_TOPIC, help="Tracking topic to read")
+    parser.add_argument("--topic", help="Override the joint tracking topic")
     args = parser.parse_args()
 
     try:
         elapsed, reference, measured, effort = read_tracking(args.bag, args.topic)
-        title = "FR3 joint 2 tracking" if args.topic == DEFAULT_TOPIC else args.topic
+        title = args.topic or "FR3 joint 2 tracking"
         plot_tracking(elapsed, reference, measured, effort, title)
     except (AnyReaderError, OSError, ValueError) as error:
         parser.exit(1, f"Could not plot tracking data: {error}\n")
