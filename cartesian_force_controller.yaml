@@ -1,0 +1,15 @@
+cartesian_force_controller:
+  ros__parameters:
+    type: fr3_joint_controller/CartesianForceController
+    force_sensor: fr3_tcp
+    flange_frame: fr3_link8
+    # Fill both transforms from the robot state before loading this controller.
+    # flange_to_tool: [x, y, z, qx, qy, qz, qw]
+    # tool_to_stiffness: [x, y, z, qx, qy, qz, qw]
+    contact_pose: [-0.0675195, 0.396815, 0.0480358, -1.59451, -0.0303511, 2.00252, 0.828859]
+    force_target: 2.0
+    force_kp: 0.2
+    force_ki: 0.5
+    run_duration: 6.0
+    force_ramp: 2.0
+    contact_loss: 0.5

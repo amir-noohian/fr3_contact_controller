@@ -1,0 +1,14 @@
+<library path="fr3_joint_controller">
+  <class
+    name="fr3_joint_controller/JointEffortController"
+    type="fr3_joint_controller::JointEffortController"
+    base_class_type="controller_interface::ControllerInterface">
+    <description>Joint effort controller for the Franka FR3.</description>
+  </class>
+  <class
+    name="fr3_joint_controller/CartesianForceController"
+    type="fr3_joint_controller::CartesianForceController"
+    base_class_type="controller_interface::ControllerInterface">
+    <description>Base-frame Z contact force control using FR3 joints 2 and 4.</description>
+  </class>
+</library>

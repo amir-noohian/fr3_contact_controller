@@ -1,0 +1,3 @@
+joint_effort_controller:
+  ros__parameters:
+    type: fr3_joint_controller/JointEffortController
