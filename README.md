@@ -80,5 +80,6 @@ ros2 control list_controller_types | grep fr3_contact_controller
 ```
 
 For tool and stiffness frame configuration, see the
-[Cartesian force controller setup](CARTESIAN_FORCE_CONTROL.md) or
-[Cartesian hybrid controller setup](CARTESIAN_HYBRID_CONTROL.md).
+[Cartesian force controller setup](CARTESIAN_FORCE_CONTROL.md),
+[Cartesian hybrid controller setup](CARTESIAN_HYBRID_CONTROL.md), or
+[Cartesian hybrid IAC1 controller setup](CARTESIAN_HYBRID_IAC1_CONTROL.md).
