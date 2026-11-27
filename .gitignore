@@ -1,0 +1,4 @@
+.env
+.franka_ros2/
+.franka_deps/
+__pycache__/
