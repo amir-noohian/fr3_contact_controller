@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <memory>
 #include <stdexcept>
@@ -10,8 +11,11 @@
 #include <vector>
 
 #include <controller_interface/controller_interface.hpp>
+#include <franka_msgs/msg/franka_robot_state.hpp>
 #include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/create_publisher.hpp>
+#include <rclcpp/qos.hpp>
+#include <realtime_tools/realtime_buffer.hpp>
 #include <realtime_tools/realtime_publisher.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
 
@@ -23,21 +27,41 @@ using Joints = std::array<double, 7>;
 using Telemetry = std_msgs::msg::Float64MultiArray;
 constexpr std::size_t joint2 = 1;
 constexpr std::size_t joint4 = 3;
-constexpr Joints hold_kp{600, 0, 600, 0, 250, 150, 50};
-constexpr Joints hold_kd{50, 0, 50, 0, 30, 25, 15};
+constexpr Joints hold_kp{600, 120, 600, 120, 250, 150, 50};
+constexpr Joints hold_kd{50, 12, 50, 12, 30, 25, 15};
 constexpr Joints effort_limit{12, 12, 12, 12, 5, 5, 5};
+constexpr double tare_duration = 0.25;
+constexpr double tare_timeout = 2.0;
+constexpr double stationary_speed = 0.02;
+constexpr double pose_tolerance = 0.02;
+constexpr double transition_duration = 0.15;
+constexpr double no_contact_travel = 0.01;
 
 enum class Phase {
-  taring, seeking_contact, regulating, complete, invalid_state, force_limit,
-  workspace_limit, joint_limit, jacobian_limit, no_contact, contact_lost, speed_limit
+  taring = 0, force_control = 2, complete, invalid_state, force_limit,
+  workspace_limit, joint_limit, jacobian_limit, no_contact, contact_lost, speed_limit,
+  tare_timeout = 14
 };
+
+bool terminal_phase(Phase phase)
+{
+  return (phase >= Phase::complete && phase <= Phase::speed_limit) ||
+         phase == Phase::tare_timeout;
+}
+
+double smooth_step(double fraction)
+{
+  const double s = std::clamp(fraction, 0.0, 1.0);
+  return s * s * (3.0 - 2.0 * s);
+}
 
 bool active_joint(std::size_t i)
 {
   return i == joint2 || i == joint4;
 }
 
-pinocchio::SE3 read_transform(const std::vector<double> & pose)
+template<typename Pose>
+pinocchio::SE3 read_transform(const Pose & pose)
 {
   if (pose.size() != 7 || !std::all_of(pose.begin(), pose.end(),
     [](double value) {return std::isfinite(value);}))
@@ -50,6 +74,13 @@ pinocchio::SE3 read_transform(const std::vector<double> & pose)
   }
   return {rotation.normalized().toRotationMatrix(), Eigen::Vector3d(pose[0], pose[1], pose[2])};
 }
+
+struct RobotTransforms
+{
+  pinocchio::SE3 flange_to_tool{pinocchio::SE3::Identity()};
+  pinocchio::SE3 tool_to_stiffness{pinocchio::SE3::Identity()};
+  std::chrono::steady_clock::time_point received{};
+};
 
 template<typename Interfaces>
 std::size_t find_interface(const Interfaces & interfaces, const std::string & name)
@@ -75,11 +106,14 @@ public:
   {
     auto_declare<std::string>("force_sensor", "fr3_tcp");
     auto_declare<std::string>("flange_frame", "fr3_link8");
+    auto_declare<std::string>("robot_state_topic", "/franka_robot_state_broadcaster/robot_state");
     auto_declare<std::vector<double>>("flange_to_tool", {});
     auto_declare<std::vector<double>>("tool_to_stiffness", {});
+    auto_declare<bool>("require_contact_pose", false);
     auto_declare<std::vector<double>>(
       "contact_pose", {-0.0675195, 0.396815, 0.0480358, -1.59451, -0.0303511, 2.00252, 0.828859});
     auto_declare<double>("force_target", 2.0);
+    auto_declare<double>("max_vertical_speed", 0.02);
     auto_declare<double>("force_kp", 0.2);
     auto_declare<double>("force_ki", 0.5);
     auto_declare<double>("run_duration", 6.0);
@@ -116,10 +150,20 @@ public:
     try {
       sensor_ = node->get_parameter("force_sensor").as_string();
       const auto flange = node->get_parameter("flange_frame").as_string();
-      flange_to_tool_ = read_transform(node->get_parameter("flange_to_tool").as_double_array());
-      tool_to_stiffness_ = read_transform(node->get_parameter("tool_to_stiffness").as_double_array());
+      const auto flange_to_tool = node->get_parameter("flange_to_tool").as_double_array();
+      const auto tool_to_stiffness = node->get_parameter("tool_to_stiffness").as_double_array();
+      if (flange_to_tool.empty() != tool_to_stiffness.empty()) {
+        throw std::invalid_argument("Set both tool transforms or leave both unset");
+      }
+      use_robot_transforms_ = flange_to_tool.empty();
+      if (!use_robot_transforms_) {
+        flange_to_tool_ = read_transform(flange_to_tool);
+        tool_to_stiffness_ = read_transform(tool_to_stiffness);
+      }
       const auto pose = node->get_parameter("contact_pose").as_double_array();
+      require_contact_pose_ = node->get_parameter("require_contact_pose").as_bool();
       target_ = node->get_parameter("force_target").as_double();
+      max_vertical_speed_ = node->get_parameter("max_vertical_speed").as_double();
       kp_ = node->get_parameter("force_kp").as_double();
       ki_ = node->get_parameter("force_ki").as_double();
       duration_ = node->get_parameter("run_duration").as_double();
@@ -134,6 +178,9 @@ public:
         ramp_ <= 0.0 || duration_ < 2.0 * ramp_ || contact_loss_ > target_)
       {
         throw std::invalid_argument("Invalid force target, ramp, contact threshold, sensor, or pose");
+      }
+      if (!std::isfinite(max_vertical_speed_) || max_vertical_speed_ <= 0.0) {
+        throw std::invalid_argument("max_vertical_speed must be finite and positive");
       }
 
       model_ = pinocchio::Model{};
@@ -168,8 +215,18 @@ public:
         *node, "~/force_tracking", rclcpp::QoS(10));
       telemetry_ = std::make_unique<realtime_tools::RealtimePublisher<Telemetry>>(publisher);
       telemetry_->lock();
-      telemetry_->msg_.data.resize(15);
+      telemetry_->msg_.data.resize(17);
       telemetry_->unlock();
+      state_subscription_.reset();
+      robot_transforms_.writeFromNonRT(RobotTransforms{});
+      if (use_robot_transforms_) {
+        const auto topic = node->get_parameter("robot_state_topic").as_string();
+        state_subscription_ = node->create_subscription<franka_msgs::msg::FrankaRobotState>(
+          topic, rclcpp::SensorDataQoS().keep_last(1),
+          [this](const franka_msgs::msg::FrankaRobotState & state) {
+            cache_robot_transforms(state);
+          });
+      }
     } catch (const std::exception & error) {
       RCLCPP_ERROR(node->get_logger(), "Cannot configure Cartesian force controller: %s", error.what());
       return Callback::ERROR;
@@ -179,6 +236,17 @@ public:
 
   Callback on_activate(const State &) override
   {
+    if (use_robot_transforms_) {
+      const auto & transforms = *robot_transforms_.readFromRT();
+      if (std::chrono::steady_clock::now() - transforms.received > std::chrono::seconds(1)) {
+        RCLCPP_ERROR(
+          get_node()->get_logger(),
+          "No recent valid tool transforms on robot_state_topic. Check the Franka state broadcaster");
+        return Callback::ERROR;
+      }
+      flange_to_tool_ = transforms.flange_to_tool;
+      tool_to_stiffness_ = transforms.tool_to_stiffness;
+    }
     try {
       const auto command_names = command_interface_configuration().names;
       const auto state_names = state_interface_configuration().names;
@@ -195,17 +263,28 @@ public:
       return Callback::ERROR;
     }
     Eigen::Vector3d force;
-    if (!read_state(force) || !at_contact_pose()) {
-      RCLCPP_ERROR(get_node()->get_logger(), "Start stationary and within 0.02 rad of contact_pose");
+    if (!read_state(force)) {
+      RCLCPP_ERROR(get_node()->get_logger(), "Could not read valid joint and force states");
+      return Callback::ERROR;
+    }
+    for (std::size_t i = 0; i < joints_.size(); ++i) {
+      start_[i] = q_[q_index_[i]];
+    }
+    if (!stationary_at(require_contact_pose_ ? contact_pose_ : start_)) {
+      RCLCPP_ERROR(
+        get_node()->get_logger(),
+        "Start stationary within joint limits and, if required, within 0.02 rad of contact_pose");
       return Callback::ERROR;
     }
 
     previous_.fill(0.0);
-    tare_sum_.setZero();
-    tare_.setZero();
+    tare_sum_ = 0.0;
+    tare_ = 0.0;
     tare_time_ = 0.0;
     elapsed_ = 0.0;
+    phase_elapsed_ = 0.0;
     contact_time_ = 0.0;
+    contact_confirmed_ = false;
     integral_ = 0.0;
     preload_ = 0.0;
     tool_position_.setZero();
@@ -213,8 +292,10 @@ public:
     measured_ = 0.0;
     reference_ = 0.0;
     compression_ = 0.0;
+    vertical_speed_ = 0.0;
     publish_elapsed_ = 0.0;
     phase_ = Phase::taring;
+    origin_pending_ = true;
     return write_efforts(previous_) ? Callback::SUCCESS : Callback::ERROR;
   }
 
@@ -231,7 +312,7 @@ public:
       return Result::OK;
     }
     const double step = 100.0 * std::min(dt, 0.001);
-    if (phase_ >= Phase::complete) {
+    if (terminal_phase(phase_)) {
       return ramp_down(dt, step);
     }
     Eigen::Vector3d sensor_force;
@@ -251,6 +332,11 @@ public:
     if (!tool_position_.allFinite() || !force.allFinite() || !jacobian_.allFinite()) {
       return stop(Phase::invalid_state, dt, step);
     }
+    elapsed_ += dt;
+    measured_ = force.z() - tare_;
+    if (std::abs(measured_) > 12.0) {
+      return stop(Phase::force_limit, dt, step);
+    }
 
     // Shift the flange Jacobian to the tool point without changing the world-aligned axes.
     const Eigen::Vector3d offset = tool_position_ - flange.translation();
@@ -263,37 +349,14 @@ public:
     {
       return stop(Phase::jacobian_limit, dt, step);
     }
-    if (std::abs((z_jacobian * dq_).value()) > 0.02) {
+    vertical_speed_ = (z_jacobian * dq_).value();
+    if (!std::isfinite(vertical_speed_) || std::abs(vertical_speed_) > max_vertical_speed_) {
       return stop(Phase::speed_limit, dt, step);
     }
 
-    if (phase_ == Phase::taring) {
-      measured_ = force.z();
-      if (std::abs(measured_) > 12.0) {
-        return stop(Phase::force_limit, dt, step);
-      }
-      if (!at_contact_pose()) {
-        return stop(Phase::joint_limit, dt, step);
-      }
-      tare_sum_ += force * dt;
-      tare_time_ += dt;
-      if (tare_time_ >= 0.25) {
-        tare_ = tare_sum_ / tare_time_;
-        preload_ = std::clamp(force.z() - tare_.z(), 0.0, 10.0);
-        origin_ = tool_position_;
-        for (std::size_t i = 0; i < joints_.size(); ++i) {
-          start_[i] = q_[q_index_[i]];
-        }
-        phase_ = Phase::seeking_contact;
-      }
-      publish(dt);
-      return Result::OK;
-    }
-
-    elapsed_ += dt;
-    measured_ = force.z() - tare_.z();
-    if (std::abs(measured_) > 12.0) {
-      return stop(Phase::force_limit, dt, step);
+    if (origin_pending_) {
+      origin_ = tool_position_;
+      origin_pending_ = false;
     }
     const Eigen::Vector3d displacement = tool_position_ - origin_;
     if (std::hypot(displacement.x(), displacement.z()) > 0.02) {
@@ -303,30 +366,63 @@ public:
       return stop(Phase::joint_limit, dt, step);
     }
 
-    if (phase_ == Phase::seeking_contact) {
-      contact_time_ = measured_ >= 0.5 ? contact_time_ + dt : 0.0;
-      if (contact_time_ >= 0.03) {
-        phase_ = Phase::regulating;
-      } else if (elapsed_ >= 4.0 || std::abs(displacement.z()) >= 0.01) {
-        return stop(Phase::no_contact, dt, step);
+    phase_elapsed_ += dt;
+    if (phase_ == Phase::taring) {
+      if (stationary_at(start_)) {
+        tare_sum_ += force.z() * dt;
+        tare_time_ += dt;
+      } else {
+        tare_sum_ = 0.0;
+        tare_time_ = 0.0;
+      }
+      if (tare_time_ >= tare_duration) {
+        tare_ = tare_sum_ / tare_time_;
+        measured_ = force.z() - tare_;
+        if (std::abs(measured_) > 12.0) {
+          return stop(Phase::force_limit, dt, step);
+        }
+        phase_ = Phase::force_control;
+        phase_elapsed_ = 0.0;
+        preload_ = std::clamp(measured_, 0.0, 10.0);
+        handoff_effort_ = previous_;
+      } else if (phase_elapsed_ >= tare_timeout) {
+        return stop(Phase::tare_timeout, dt, step);
       }
     }
-    if (elapsed_ >= duration_) {
-      return stop(Phase::complete, dt, step);
-    }
-    if (phase_ == Phase::regulating && measured_ < contact_loss_) {
-      // Falling below the contact threshold during the planned unload ends the run.
-      return stop(elapsed_ >= duration_ - ramp_ ? Phase::complete : Phase::contact_lost, dt, step);
-    }
 
-    const double s = std::clamp(std::min(elapsed_, duration_ - elapsed_) / ramp_, 0.0, 1.0);
-    reference_ = preload_ + s * s * (3.0 - 2.0 * s) * (target_ - preload_);
-    const double error = reference_ - measured_;
-    const double raw_force = reference_ + kp_ * error + integral_;
+    reference_ = 0.0;
+    double raw_force = 0.0;
+    if (phase_ == Phase::force_control) {
+      if (!contact_confirmed_) {
+        if (phase_elapsed_ >= 4.0 || std::abs(displacement.z()) >= no_contact_travel) {
+          return stop(Phase::no_contact, dt, step);
+        }
+        if (phase_elapsed_ > 0.0) {
+          contact_time_ = measured_ >= std::max(0.5, contact_loss_) ? contact_time_ + dt : 0.0;
+          contact_confirmed_ = contact_time_ >= 0.03;
+        }
+      }
+      const bool unloading = phase_elapsed_ >= duration_ - ramp_;
+      const bool contact_lost = contact_confirmed_ && measured_ < contact_loss_;
+      if (phase_elapsed_ >= duration_ || (unloading && contact_lost)) {
+        return stop(Phase::complete, dt, step);
+      }
+      if (contact_lost) {
+        return stop(Phase::contact_lost, dt, step);
+      }
+      reference_ = unloading ?
+        target_ * smooth_step((duration_ - phase_elapsed_) / ramp_) :
+        preload_ + smooth_step(phase_elapsed_ / ramp_) * (target_ - preload_);
+      raw_force = reference_ + kp_ * (reference_ - measured_) + integral_;
+      compression_ = std::clamp(raw_force, 0.0, 10.0);
+    } else {
+      compression_ = 0.0;
+    }
     if (!std::isfinite(raw_force)) {
       return stop(Phase::invalid_state, dt, step);
     }
-    compression_ = std::clamp(raw_force, 0.0, 10.0);
+
+    const double blend = smooth_step(phase_elapsed_ / transition_duration);
     Joints command{};
     bool active_limited = false;
     for (std::size_t i = 0; i < joints_.size(); ++i) {
@@ -335,8 +431,12 @@ public:
       if (std::abs(position_error) > (active ? 0.10 : 0.08)) {
         return stop(Phase::joint_limit, dt, step);
       }
-      const double raw = active ? -compression_ * z_jacobian[v_index_[i]] :
-        hold_kp[i] * position_error - hold_kd[i] * dq_[v_index_[i]];
+      const double velocity = dq_[v_index_[i]];
+      double raw = hold_kp[i] * position_error - hold_kd[i] * velocity;
+      if (active && phase_ == Phase::force_control) {
+        const double force_effort = -compression_ * z_jacobian[v_index_[i]];
+        raw = handoff_effort_[i] + blend * (force_effort - handoff_effort_[i]);
+      }
       if (!std::isfinite(raw)) {
         return stop(Phase::invalid_state, dt, step);
       }
@@ -345,9 +445,12 @@ public:
       active_limited |= active && command[i] != raw;
     }
 
+    const double error = reference_ - measured_;
     const bool can_integrate = (raw_force > 0.0 && raw_force < 10.0) ||
       (raw_force >= 10.0 && error < 0.0) || (raw_force <= 0.0 && error > 0.0);
-    if (phase_ == Phase::regulating && !active_limited && can_integrate) {
+    if (phase_ == Phase::force_control && contact_confirmed_ &&
+      blend >= 1.0 && !active_limited && can_integrate)
+    {
       integral_ = std::clamp(integral_ + ki_ * dt * error, -2.0, 2.0);
     }
     if (!write_efforts(command)) {
@@ -360,6 +463,24 @@ public:
   }
 
 private:
+  void cache_robot_transforms(const franka_msgs::msg::FrankaRobotState & state)
+  {
+    const auto as_transform = [](const auto & pose) {
+      const auto & p = pose.position;
+      const auto & q = pose.orientation;
+      return read_transform(std::array<double, 7>{p.x, p.y, p.z, q.x, q.y, q.z, q.w});
+    };
+    RobotTransforms transforms;
+    try {
+      transforms.flange_to_tool = as_transform(state.f_t_ee.pose);
+      transforms.tool_to_stiffness = as_transform(state.ee_t_k.pose);
+      transforms.received = std::chrono::steady_clock::now();
+    } catch (const std::invalid_argument &) {
+      // An invalid sample also invalidates the previous transform snapshot.
+    }
+    robot_transforms_.writeFromNonRT(transforms);
+  }
+
   bool read_state(Eigen::Vector3d & force)
   {
     for (std::size_t i = 0; i < joints_.size(); ++i) {
@@ -388,11 +509,14 @@ private:
     return q2 > -1.8061 && q2 < 1.8061 && q4 > -3.0470 && q4 < -0.1469;
   }
 
-  bool at_contact_pose() const
+  bool stationary_at(const Joints & pose) const
   {
     for (std::size_t i = 0; i < joints_.size(); ++i) {
-      if (std::abs(q_[q_index_[i]] - contact_pose_[i]) > 0.02 ||
-        std::abs(dq_[v_index_[i]]) > 0.02)
+      const auto index = q_index_[i];
+      if (q_[index] < model_.lowerPositionLimit[index] ||
+        q_[index] > model_.upperPositionLimit[index] ||
+        std::abs(q_[index] - pose[i]) > pose_tolerance ||
+        std::abs(dq_[v_index_[i]]) > stationary_speed)
       {
         return false;
       }
@@ -448,6 +572,8 @@ private:
     values[6] = tool_position_.z();
     values[7] = static_cast<double>(phase_);
     std::copy(previous_.begin(), previous_.end(), values.begin() + 8);
+    values[15] = vertical_speed_;
+    values[16] = max_vertical_speed_;
     telemetry_->unlockAndPublish();
   }
 
@@ -456,7 +582,7 @@ private:
   std::array<std::size_t, 7> positions_{}, velocities_{}, efforts_{};
   std::array<std::size_t, 3> forces_{};
   std::array<int, 7> q_index_{}, v_index_{};
-  Joints contact_pose_{}, start_{}, previous_{};
+  Joints contact_pose_{}, start_{}, previous_{}, handoff_effort_{};
   pinocchio::Model model_;
   std::unique_ptr<pinocchio::Data> data_;
   pinocchio::FrameIndex flange_frame_{};
@@ -464,11 +590,18 @@ private:
   pinocchio::SE3 tool_to_stiffness_{pinocchio::SE3::Identity()};
   Eigen::VectorXd q_, dq_;
   Eigen::Matrix<double, 6, Eigen::Dynamic> jacobian_;
-  Eigen::Vector3d tare_sum_, tare_, tool_position_, origin_;
+  Eigen::Vector3d tool_position_, origin_;
   std::unique_ptr<realtime_tools::RealtimePublisher<Telemetry>> telemetry_;
+  realtime_tools::RealtimeBuffer<RobotTransforms> robot_transforms_;
+  rclcpp::Subscription<franka_msgs::msg::FrankaRobotState>::SharedPtr state_subscription_;
+  bool use_robot_transforms_{true};
+  bool require_contact_pose_{false};
+  bool origin_pending_{false};
+  bool contact_confirmed_{false};
   Phase phase_{Phase::taring};
-  double target_{}, kp_{}, ki_{}, duration_{}, ramp_{}, contact_loss_{};
-  double tare_time_{}, elapsed_{}, contact_time_{}, integral_{}, preload_{};
+  double target_{}, max_vertical_speed_{}, kp_{}, ki_{}, duration_{}, ramp_{}, contact_loss_{};
+  double tare_time_{}, tare_sum_{}, tare_{};
+  double elapsed_{}, phase_elapsed_{}, contact_time_{}, integral_{}, preload_{}, vertical_speed_{};
   double measured_{}, reference_{}, compression_{}, publish_elapsed_{};
 };
 }  // namespace fr3_joint_controller

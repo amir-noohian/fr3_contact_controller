@@ -9,6 +9,7 @@ endif()
 find_package(ament_cmake REQUIRED)
 find_package(control_msgs REQUIRED)
 find_package(controller_interface REQUIRED)
+find_package(franka_msgs REQUIRED)
 find_package(hardware_interface REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
@@ -38,6 +39,7 @@ target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
 ament_target_dependencies(${PROJECT_NAME}
   control_msgs
   controller_interface
+  franka_msgs
   hardware_interface
   pluginlib
   rclcpp

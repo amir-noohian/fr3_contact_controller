@@ -11,6 +11,7 @@
 
   <depend>control_msgs</depend>
   <depend>controller_interface</depend>
+  <depend>franka_msgs</depend>
   <depend>hardware_interface</depend>
   <depend>pluginlib</depend>
   <depend>rclcpp</depend>

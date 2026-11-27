@@ -23,8 +23,15 @@ colcon build --symlink-install --packages-select fr3_joint_controller --cmake-ar
 source install/setup.bash
 ```
 
-Restart Franka bringup from the sourced workspace. With the robot state
-broadcaster running, inspect its full-state topic:
+Restart Franka bringup from the sourced workspace. On the FR3, keep the
+Franka robot state broadcaster running. The controller reads the current
+flange-to-end-effector transform (`f_t_ee`) and end-effector-to-stiffness
+transform (`ee_t_k`) from its full-state topic and copies them on activation.
+The first defines the tool point for kinematics. The second gives the
+orientation of the frame used for estimated force feedback.
+
+The default topic is `/franka_robot_state_broadcaster/robot_state`. To verify
+the topic or inspect the published transforms:
 
 ```bash
 ros2 topic list -t | grep 'franka_msgs/msg/FrankaRobotState'
@@ -32,13 +39,11 @@ ros2 topic echo /franka_robot_state_broadcaster/robot_state --once --field f_t_e
 ros2 topic echo /franka_robot_state_broadcaster/robot_state --once --field ee_t_k.pose
 ```
 
-Use the topic listed by the first command if your bringup uses a namespace.
-In `cartesian_force_controller.yaml`, fill both transform arrays in
-`[x, y, z, qx, qy, qz, qw]` order. Copy `f_t_ee.pose` into
-`flange_to_tool`, and `ee_t_k.pose` into `tool_to_stiffness`. These are
-the robot's configured tool and stiffness transforms. Configuration fails
-if either is missing. Update the transforms if the physical setup changes.
-The workspace and Jacobian checks use the configured end-effector point.
+Set `robot_state_topic` in `cartesian_force_controller.yaml` if your
+broadcaster uses a different topic. Activation requires a valid sample
+received within the last second. For a backend without a Franka state
+broadcaster, set both `flange_to_tool` and `tool_to_stiffness` explicitly
+in `[x, y, z, qx, qy, qz, qw]` order.
 
 Load the plugin inactive:
 
@@ -52,16 +57,31 @@ ros2 control list_controllers
 
 ## Run behavior
 
-Position the arm separately at the configured `contact_pose`, within 0.02 rad
-on every joint, with the stationary tool clear of the surface. The surface
+Position the arm manually with the stationary tool clear of the surface.
+The controller captures the current joint angles on activation.
+Set `require_contact_pose: true` to require the configured `contact_pose`
+within 0.02 rad on every joint. The surface
 should be horizontal and below the tool, within the 10 mm contact search
-travel. Deactivate any other arm effort controller before activating this
-plugin. Activation starts a 250 ms unloaded tare followed automatically by
-the experiment. There is no automatic move to the start pose or return home.
+travel. Deactivate any other arm command controller before activating this
+plugin.
 
-The reference ramps up, holds, then unloads using the configured timing.
-Contact must be confirmed for 30 ms. The run checks force, travel, vertical
-speed, joint excursion and available Z Jacobian authority. On completion or
+Activation runs two phases:
+
+1. **Tare.** Hold the captured joint angles and collect 250 ms of continuous
+   stationary, unloaded force samples. Motion restarts the sample window.
+   The controller stops if the tare is incomplete after two seconds.
+2. **Force control.** Ramp the downward force reference from the corrected
+   measurement to the configured target, hold, and unload toward zero.
+   The reference is applied through the tool's Z Jacobian. The integral
+   term is enabled after 30 ms of confirmed contact. The controller stops
+   if contact isn't confirmed within four seconds or 10 mm of vertical
+   travel.
+
+The supplied YAML targets 3 N. The controller caps commanded compression at
+10 N and uses 0.5 m/s as the vertical speed abort threshold. It does not
+command a vertical velocity. It also checks measured force, workspace
+travel, joint excursion, and available Z Jacobian
+authority. On completion or
 a guard trip, effort slews to zero and the controller remains active in a
 terminal state. Deactivate before the next run to release its effort interfaces.
 Use the physical stop for unexpected motion.
@@ -82,9 +102,24 @@ ros2 bag record /cartesian_force_controller/force_tracking
 The topic is a `Float64MultiArray` published at approximately 50 Hz.
 The fields in order are elapsed run time (s), force target (N), ramped
 reference (N), measured compression (N), limited compression request (N),
-tool X (m), tool Z (m), phase code, and seven outgoing joint efforts (Nm).
+tool X (m), tool Z (m), phase code, seven outgoing joint efforts (Nm),
+vertical velocity (m/s), and the configured speed guard (m/s).
 
-Phase codes are 0 taring, 1 seeking contact, 2 regulating, 3 complete,
+Phase codes are 0 taring, 2 force control, 3 complete,
 4 invalid state or timing, 5 force limit, 6 workspace limit, 7 joint limit,
-8 insufficient Jacobian authority, 9 no contact, 10 contact lost and
-11 vertical speed limit.
+8 insufficient Jacobian authority, 9 no contact, 10 contact lost,
+11 vertical speed limit, and 14 tare timed out. Older bags can also contain
+1 seeking contact, 12 settling, and 13 settling timed out.
+
+Run the plotter on the host with the same Python environment used for
+`plot_joint_tracking.py`:
+
+```bash
+python scripts/plot_force_tracking.py force_tracking_run
+```
+
+The plot shows the ramped reference and tared measured compression in
+newtons. It labels the unloaded tare signal separately and marks the stop
+phase. New bags also show vertical velocity and the speed guard. The
+controller repeats its last measurement after stopping, so the plot ends
+the measured force curve at that point.

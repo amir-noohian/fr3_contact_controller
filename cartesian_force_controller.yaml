@@ -3,11 +3,15 @@ cartesian_force_controller:
     type: fr3_joint_controller/CartesianForceController
     force_sensor: fr3_tcp
     flange_frame: fr3_link8
-    # Fill both transforms from the robot state before loading this controller.
+    # Read the configured tool transforms from the robot state by default.
+    robot_state_topic: /franka_robot_state_broadcaster/robot_state
+    # Set both overrides for a backend without the Franka state broadcaster.
     # flange_to_tool: [x, y, z, qx, qy, qz, qw]
     # tool_to_stiffness: [x, y, z, qx, qy, qz, qw]
-    contact_pose: [-0.0675195, 0.396815, 0.0480358, -1.59451, -0.0303511, 2.00252, 0.828859]
-    force_target: 2.0
+    require_contact_pose: false
+    contact_pose: [0.0231124, -0.0687684, 0.00836939, -2.30399, -0.0196822, 2.16969, 0.809078]
+    force_target: 3.0
+    max_vertical_speed: 0.5  # m/s abort guard
     force_kp: 0.2
     force_ki: 0.5
     run_duration: 6.0
