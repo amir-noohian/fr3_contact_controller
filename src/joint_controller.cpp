@@ -1,55 +1,48 @@
-#include <algorithm>
-#include <array>
-#include <cmath>
+#include "fr3_contact_controller/joint_controller.hpp"
 
+#include <algorithm>
+#include <cmath>
+#include <exception>
 #include <string>
 
-#include <controller_interface/controller_interface.hpp>
-#include <pluginlib/class_list_macros.hpp>
 #include <pinocchio/algorithm/rnea.hpp>
 #include <pinocchio/parsers/urdf.hpp>
-#include <control_msgs/msg/joint_controller_state.hpp>
+#include <pluginlib/class_list_macros.hpp>
 #include <rclcpp/create_publisher.hpp>
-#include <realtime_tools/realtime_publisher.hpp>
 
 namespace fr3_contact_controller
 {
-
-class JointController : public controller_interface::ControllerInterface
+controller_interface::CallbackReturn JointController::on_init()
 {
-public:
-  controller_interface::CallbackReturn on_init() override
-  {
-    return controller_interface::CallbackReturn::SUCCESS;
+  return controller_interface::CallbackReturn::SUCCESS;
+}
+
+controller_interface::InterfaceConfiguration JointController::command_interface_configuration() const
+{
+  controller_interface::InterfaceConfiguration config{
+    controller_interface::interface_configuration_type::INDIVIDUAL, {}};
+
+  for (int joint = 1; joint <= 7; ++joint) {
+    config.names.push_back("fr3_joint" + std::to_string(joint) + "/effort");
   }
+  return config;
+}
 
-  controller_interface::InterfaceConfiguration command_interface_configuration() const override
-  {
-    controller_interface::InterfaceConfiguration config{
-      controller_interface::interface_configuration_type::INDIVIDUAL, {}};
+controller_interface::InterfaceConfiguration JointController::state_interface_configuration() const
+{
+  controller_interface::InterfaceConfiguration config{
+    controller_interface::interface_configuration_type::INDIVIDUAL, {}};
 
-    for (int joint = 1; joint <= 7; ++joint) {
-      config.names.push_back("fr3_joint" + std::to_string(joint) + "/effort");
-    }
-    return config;
+  for (int joint = 1; joint <= 7; ++joint) {
+    const auto name = "fr3_joint" + std::to_string(joint);
+    config.names.push_back(name + "/position");
+    config.names.push_back(name + "/velocity");
   }
+  return config;
+}
 
-  controller_interface::InterfaceConfiguration state_interface_configuration() const override
-  {
-    controller_interface::InterfaceConfiguration config{
-      controller_interface::interface_configuration_type::INDIVIDUAL, {}};
-
-    for (int joint = 1; joint <= 7; ++joint) {
-      const auto name = "fr3_joint" + std::to_string(joint);
-      config.names.push_back(name + "/position");
-      config.names.push_back(name + "/velocity");
-    }
-    return config;
-  }
-
-
-controller_interface::CallbackReturn on_configure(
-  const rclcpp_lifecycle::State &) override
+controller_interface::CallbackReturn JointController::on_configure(
+  const rclcpp_lifecycle::State &)
 {
   using CallbackReturn = controller_interface::CallbackReturn;
   const auto logger = get_node()->get_logger();
@@ -91,7 +84,7 @@ controller_interface::CallbackReturn on_configure(
   }
 
   auto publisher = rclcpp::create_publisher<TrackingState>(
-  *get_node(), "~/joint2_tracking", rclcpp::QoS(10));
+    *get_node(), "~/joint2_tracking", rclcpp::QoS(10));
   tracking_publisher_ =
     std::make_unique<realtime_tools::RealtimePublisher<TrackingState>>(publisher);
 
@@ -99,9 +92,8 @@ controller_interface::CallbackReturn on_configure(
   return CallbackReturn::SUCCESS;
 }
 
-
-controller_interface::CallbackReturn on_activate(
-  const rclcpp_lifecycle::State &) override
+controller_interface::CallbackReturn JointController::on_activate(
+  const rclcpp_lifecycle::State &)
 {
   using CallbackReturn = controller_interface::CallbackReturn;
 
@@ -135,16 +127,14 @@ controller_interface::CallbackReturn on_activate(
     hold_position_[i] = *position;
   }
 
-  // Enable activation after the effort update and deactivation are implemented.
   elapsed_seconds_ = 0.0;
-  tracking_ticks_ = 0.0;
-    previous_effort_.fill(0.0);
-    return write_efforts(previous_effort_) ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
+  tracking_ticks_ = 0;
+  previous_effort_.fill(0.0);
+  return write_efforts(previous_effort_) ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
 }
 
-
-controller_interface::CallbackReturn on_deactivate(
-  const rclcpp_lifecycle::State &) override
+controller_interface::CallbackReturn JointController::on_deactivate(
+  const rclcpp_lifecycle::State &)
 {
   using CallbackReturn = controller_interface::CallbackReturn;
 
@@ -152,8 +142,8 @@ controller_interface::CallbackReturn on_deactivate(
   return write_efforts(previous_effort_) ? CallbackReturn::SUCCESS : CallbackReturn::ERROR;
 }
 
-controller_interface::return_type update(
-  const rclcpp::Time & time, const rclcpp::Duration & period) override
+controller_interface::return_type JointController::update(
+  const rclcpp::Time & time, const rclcpp::Duration & period)
 {
   using Result = controller_interface::return_type;
 
@@ -246,42 +236,17 @@ controller_interface::return_type update(
   return Result::OK;
 }
 
-private:
-  std::array<double, 7> hold_position_{};
-  std::array<std::size_t, 7> position_index_{};
-  std::array<std::size_t, 7> velocity_index_{};
-  std::array<std::size_t, 7> effort_index_{};
-  double elapsed_seconds_{0.0};
-
-  pinocchio::Model model_;
-  std::unique_ptr<pinocchio::Data> model_data_;
-  std::array<int, 7> model_q_index_{};
-  std::array<int, 7> model_v_index_{};
-  Eigen::VectorXd q_, dq_, desired_ddq_;
-
-  using TrackingState = control_msgs::msg::JointControllerState;
-  std::unique_ptr<realtime_tools::RealtimePublisher<TrackingState>> tracking_publisher_;
-  unsigned int tracking_ticks_{0};
-
-  using JointEfforts = std::array<double, 7>;
-  JointEfforts previous_effort_{};
-
-  bool write_efforts(const JointEfforts & efforts)
-  {
-    bool success = true;
-    for (std::size_t i = 0; i < efforts.size(); ++i) {
-      if (!command_interfaces_[effort_index_[i]].set_value(efforts[i])) {
-        success = false;
-      }
+bool JointController::write_efforts(const JointEfforts & efforts)
+{
+  bool success = true;
+  for (std::size_t i = 0; i < efforts.size(); ++i) {
+    if (!command_interfaces_[effort_index_[i]].set_value(efforts[i])) {
+      success = false;
     }
-    return success;
-
+  }
+  return success;
 }
-
-};
-
 }  // namespace fr3_contact_controller
 
 PLUGINLIB_EXPORT_CLASS(
-  fr3_contact_controller::JointController,
-  controller_interface::ControllerInterface)
+  fr3_contact_controller::JointController, controller_interface::ControllerInterface)

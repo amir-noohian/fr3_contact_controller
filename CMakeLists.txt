@@ -34,6 +34,7 @@ add_library(${PROJECT_NAME} SHARED
   src/cartesian_force_controller.cpp
   src/cartesian_hybrid_controller.cpp
   src/cartesian_hybrid_iac1_controller.cpp
+  src/cartesian_hybrid_iac1_friction_controller.cpp
   src/joint_controller.cpp
 )
 target_compile_features(${PROJECT_NAME} PRIVATE cxx_std_17)
@@ -65,6 +66,7 @@ install(FILES
   cartesian_force_controller.yaml
   cartesian_hybrid_controller.yaml
   cartesian_hybrid_iac1_controller.yaml
+  cartesian_hybrid_iac1_friction_controller.yaml
   joint_controller.yaml
   DESTINATION share/${PROJECT_NAME}
 )
